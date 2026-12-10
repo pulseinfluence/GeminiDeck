@@ -2,6 +2,13 @@
 
 A matte hardware-styled AI DJ companion app for Spotify built in **Kotlin + Jetpack Compose**, pairing **Spotify App Remote IPC** and the **2026 Spotify Web API** with **Gemini** curation, **Two-Tier Free TTS** (Groq Orpheus + Gemini TTS + Android `TextToSpeech` fallback), hardware-backed **Android Keystore + DataStore** secret storage, and **Room SQLite** telemetry.
 
+## Download APK
+
+Download the latest compiled Android APK directly from [**GitHub Releases**](https://github.com/pulseinfluence/GeminiDeck/releases/latest):
+
+- [`GeminiDeck-debug.apk`](https://github.com/pulseinfluence/GeminiDeck/releases/latest/download/GeminiDeck-debug.apk)
+- [`apk-cert.txt`](https://github.com/pulseinfluence/GeminiDeck/releases/latest/download/apk-cert.txt) *(contains the exact SHA-1 fingerprint for Spotify Developer Dashboard)*
+
 ---
 
 ## Architecture
