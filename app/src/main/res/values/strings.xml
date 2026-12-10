@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">GeminiDeck</string>
+    <string name="dj_channel_name">GEMINI DECK Playback</string>
+    <string name="dj_channel_description">Active AI DJ session and Spotify App Remote bridge</string>
+</resources>

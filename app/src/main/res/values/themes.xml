@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.GeminiDeck" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/obsidian_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <color name="obsidian_bg">#0D0E11</color>
+</resources>
