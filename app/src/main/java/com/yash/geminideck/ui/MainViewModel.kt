@@ -224,7 +224,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isPreviewingVoice.value = true
             val res = app.audioEngine.previewGroqVoice(key, voice)
             _isPreviewingVoice.value = false
-            showToast(if (res.succeeded) "Groq $voice (${res.latencyMs}ms)" else "Groq preview failed — check Trace")
+            showToast(
+                if (res.succeeded) "Groq $voice (${res.latencyMs}ms)"
+                else res.errorDetail?.take(55) ?: "Groq preview failed — check Trace"
+            )
         }
     }
 
@@ -238,7 +241,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isPreviewingVoice.value = true
             val res = app.audioEngine.previewGeminiVoice(key, voice)
             _isPreviewingVoice.value = false
-            showToast(if (res.succeeded) "Gemini $voice (${res.latencyMs}ms)" else "Gemini TTS preview failed")
+            showToast(
+                if (res.succeeded) "Gemini $voice (${res.latencyMs}ms)"
+                else res.errorDetail?.take(55) ?: "Gemini TTS preview failed — check Trace"
+            )
         }
     }
 

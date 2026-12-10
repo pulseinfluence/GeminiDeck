@@ -279,6 +279,7 @@ fun SettingsVaultSheet(
     preferences: DeckPreferences,
     traceEntries: List<TraceEntry>,
     isPreviewingVoice: Boolean,
+    statusMessage: String?,
     onDismiss: () -> Unit,
     onSaveCredentials: (clientId: String, geminiKey: String, groqKey: String, model: String) -> Unit,
     onSelectGeminiVoice: (String) -> Unit,
@@ -518,6 +519,23 @@ fun SettingsVaultSheet(
                             border = BorderStroke(1.dp, DeckColors.HairlineStrong)
                         ) {
                             Text("TEST ANDROID BUILT-IN TTS FALLBACK", style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        if (isPreviewingVoice || !statusMessage.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(DeckColors.RecessedWell)
+                                    .border(1.dp, DeckColors.HairlineBorder, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = if (isPreviewingVoice) "Synthesizing & playing voice preview..." else statusMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DeckColors.CyanAccent
+                                )
+                            }
                         }
                     }
                 }

@@ -80,7 +80,8 @@ data class GeminiCurationResult(
 data class TtsPlaybackResult(
     val provider: String, // "groq" | "gemini" | "system"
     val latencyMs: Long,
-    val succeeded: Boolean
+    val succeeded: Boolean,
+    val errorDetail: String? = null
 )
 
 data class VaultCredentials(

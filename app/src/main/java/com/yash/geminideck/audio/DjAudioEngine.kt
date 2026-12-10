@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -29,6 +30,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -56,7 +58,10 @@ class DjAudioEngine(
     companion object {
         private const val GROQ_SPEECH_URL = "https://api.groq.com/openai/v1/audio/speech"
         private const val GROQ_MODEL = "canopylabs/orpheus-v1-english"
-        private const val GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+        private val GEMINI_TTS_MODELS = listOf(
+            "gemini-3.8-flash-lite-tts",
+            "gemini-3.8-flash-tts"
+        )
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
@@ -68,19 +73,26 @@ class DjAudioEngine(
     private var activeTrack: AudioTrack? = null
 
     @Volatile
+    private var activeMediaPlayer: MediaPlayer? = null
+
+    @Volatile
     private var systemTts: TextToSpeech? = null
 
     @Volatile
     private var systemTtsReady = false
 
     private var groqCooldownUntilMs = 0L
-    private var geminiTtsCooldownUntilMs = 0L
+    private val geminiTtsCooldowns = ConcurrentHashMap<String, Long>()
     private val utteranceCallbacks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val lastScratchAtMs = AtomicLong(0L)
     private val scratchBusy = AtomicBoolean(false)
+    @Volatile
+    private var lastTtsError: String? = null
 
+    // Use USAGE_MEDIA + CONTENT_TYPE_SPEECH so DJ audio routes at audible media/DAC volume
+    // while AudioFocusRequest(AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) smoothly ducks Spotify.
     private val speechAudioAttrs = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
 
@@ -119,6 +131,9 @@ class DjAudioEngine(
         runCatching { activeTrack?.stop() }
         runCatching { activeTrack?.release() }
         activeTrack = null
+        runCatching { activeMediaPlayer?.stop() }
+        runCatching { activeMediaPlayer?.release() }
+        activeMediaPlayer = null
         runCatching { systemTts?.stop() }
         utteranceCallbacks.values.forEach { it.complete(false) }
         utteranceCallbacks.clear()
@@ -190,11 +205,13 @@ class DjAudioEngine(
         var success = false
 
         try {
+            lastTtsError = null
             playCallChime(connect = true)
 
             val now = System.currentTimeMillis()
             val canGroq = groqApiKey.isNotBlank() && now >= groqCooldownUntilMs
-            val canGemini = geminiApiKey.isNotBlank() && now >= geminiTtsCooldownUntilMs
+            val canGemini = geminiApiKey.isNotBlank() &&
+                GEMINI_TTS_MODELS.any { now >= (geminiTtsCooldowns[it] ?: 0L) }
 
             when (reason) {
                 SpeakReason.DIRECT_PROMPT -> {
@@ -237,7 +254,7 @@ class DjAudioEngine(
 
         val latency = System.currentTimeMillis() - startedAt
         trace.log("TTS", "Spoke via $providerUsed in ${latency}ms (ok=$success)", if (success) TraceTone.SUCCESS else TraceTone.WARN)
-        TtsPlaybackResult(provider = providerUsed, latencyMs = latency, succeeded = success)
+        TtsPlaybackResult(provider = providerUsed, latencyMs = latency, succeeded = success, errorDetail = lastTtsError)
     }
 
     suspend fun previewGroqVoice(groqApiKey: String, voice: String): TtsPlaybackResult {
@@ -271,6 +288,7 @@ class DjAudioEngine(
             .build()
         audioManager.requestAudioFocus(focusReq)
         val t0 = System.currentTimeMillis()
+        lastTtsError = null
         val ok = try {
             playCallChime(connect = true)
             block().also { playCallChime(connect = false) }
@@ -279,7 +297,7 @@ class DjAudioEngine(
         }
         val latency = System.currentTimeMillis() - t0
         trace.log("TTS_PREVIEW", "$provider preview ok=$ok (${latency}ms)", if (ok) TraceTone.SUCCESS else TraceTone.WARN)
-        TtsPlaybackResult(provider, latency, ok)
+        TtsPlaybackResult(provider, latency, ok, if (ok) null else lastTtsError)
     }
 
     /**
@@ -310,6 +328,7 @@ class DjAudioEngine(
                 http.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val err = resp.body?.string().orEmpty().take(90)
+                        lastTtsError = "Groq HTTP ${resp.code}: $err"
                         if (resp.code == 429) {
                             groqCooldownUntilMs = System.currentTimeMillis() + 5 * 60 * 1000L
                             trace.log("TTS_QUOTA", "Groq Orpheus 429 — 5m cooldown.", TraceTone.WARN)
@@ -334,7 +353,7 @@ class DjAudioEngine(
         apiKey: String,
         voiceName: String
     ): Boolean = withContext(Dispatchers.IO) {
-        val clipped = if (text.length <= 220) text else text.take(220)
+        val clipped = if (text.length <= 240) text else text.take(240)
         val payload = JsonObject().apply {
             add("contents", JsonArray().apply {
                 add(JsonObject().apply {
@@ -354,50 +373,76 @@ class DjAudioEngine(
                 })
             })
         }
+        val payloadJson = gson.toJson(payload)
+        val now = System.currentTimeMillis()
+        val activeModels = GEMINI_TTS_MODELS.filter { now >= (geminiTtsCooldowns[it] ?: 0L) }
+            .ifEmpty { GEMINI_TTS_MODELS }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_TTS_MODEL:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}"
-        val req = Request.Builder()
-            .url(url)
-            .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
-            .build()
+        for (model in activeModels) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}"
+            val req = Request.Builder()
+                .url(url)
+                .post(payloadJson.toRequestBody(JSON_MEDIA))
+                .build()
 
-        try {
-            http.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    if (resp.code == 429) {
-                        geminiTtsCooldownUntilMs = System.currentTimeMillis() + 10 * 60 * 1000L
-                        trace.log("TTS_QUOTA", "$GEMINI_TTS_MODEL 429 — 10m cooldown.", TraceTone.WARN)
-                    } else {
-                        trace.log("TTS_ERR", "$GEMINI_TTS_MODEL HTTP ${resp.code}", TraceTone.WARN)
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val json = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                    if (!resp.isSuccessful) {
+                        val apiErr = json?.getAsJsonObject("error")?.get("message")?.asString
+                            ?: "HTTP ${resp.code}"
+                        lastTtsError = "$model: $apiErr"
+                        if (resp.code == 429) {
+                            geminiTtsCooldowns[model] = System.currentTimeMillis() + 10 * 60 * 1000L
+                            trace.log("TTS_QUOTA", "$model 429 — 10m cooldown, trying fallback.", TraceTone.WARN)
+                        } else {
+                            trace.log("TTS_ERR", "$model HTTP ${resp.code}: ${apiErr.take(90)}", TraceTone.WARN)
+                        }
+                        return@use
                     }
-                    return@withContext false
-                }
-                val json = gson.fromJson(raw, JsonObject::class.java)
-                val inlineData = json?.getAsJsonArray("candidates")
-                    ?.firstOrNull()?.asJsonObject
-                    ?.getAsJsonObject("content")
-                    ?.getAsJsonArray("parts")
-                    ?.firstOrNull()?.asJsonObject
-                    ?.getAsJsonObject("inlineData")
-                    ?: return@withContext false
 
-                val b64 = inlineData.get("data")?.asString ?: return@withContext false
-                val mime = inlineData.get("mimeType")?.asString.orEmpty()
-                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    val parts = json?.getAsJsonArray("candidates")
+                        ?.firstOrNull()?.asJsonObject
+                        ?.getAsJsonObject("content")
+                        ?.getAsJsonArray("parts")
+                    val inlineData = parts?.firstNotNullOfOrNull { el ->
+                        el.asJsonObject.getAsJsonObject("inlineData")
+                    }
+                    if (inlineData == null) {
+                        lastTtsError = "$model returned no audio inlineData"
+                        trace.log("TTS_ERR", lastTtsError!!, TraceTone.WARN)
+                        return@use
+                    }
 
-                return@withContext if (bytes.size >= 4 && String(bytes, 0, 4) == "RIFF") {
-                    playWavBytes(bytes)
-                } else {
-                    val rateMatch = Regex("""rate=(\d+)""", RegexOption.IGNORE_CASE).find(mime)
-                    val sampleRate = rateMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 24000
-                    playRawPcm16Bytes(bytes, sampleRate)
+                    val b64 = inlineData.get("data")?.asString
+                    if (b64.isNullOrBlank()) {
+                        lastTtsError = "$model returned empty audio payload"
+                        return@use
+                    }
+                    val mime = inlineData.get("mimeType")?.asString.orEmpty()
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+
+                    val played = when {
+                        bytes.size >= 4 && String(bytes, 0, 4) == "RIFF" -> playWavBytes(bytes)
+                        mime.contains("mp3", true) || mime.contains("mpeg", true) ||
+                            mime.contains("ogg", true) || mime.contains("aac", true) ||
+                            mime.contains("mp4", true) -> playEncodedAudioFile(bytes, mime)
+                        else -> {
+                            val rateMatch = Regex("""rate=(\d+)""", RegexOption.IGNORE_CASE).find(mime)
+                            val sampleRate = rateMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 24000
+                            playRawPcm16Bytes(bytes, sampleRate)
+                        }
+                    }
+                    if (played) return@withContext true
+                    lastTtsError = "$model audio playback failed (mime=$mime, ${bytes.size}B)"
                 }
+            } catch (e: Exception) {
+                lastTtsError = "$model error: ${e.message}"
+                trace.log("TTS_ERR", lastTtsError!!, TraceTone.WARN)
             }
-        } catch (e: Exception) {
-            trace.log("TTS_ERR", "Gemini TTS error: ${e.message}", TraceTone.WARN)
-            false
         }
+        false
     }
 
     private suspend fun speakSystemTts(text: String): Boolean {
@@ -437,7 +482,7 @@ class DjAudioEngine(
                     }
                 }
             }
-            playPcmBlocking(pcm, sampleRate, AudioAttributes.USAGE_ASSISTANT, AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            playPcmBlocking(pcm, sampleRate, AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_SONIFICATION)
         }
     }
 
@@ -475,7 +520,7 @@ class DjAudioEngine(
         return playPcmBlocking(
             pcm = shorts,
             sampleRate = sampleRate,
-            usage = AudioAttributes.USAGE_ASSISTANT,
+            usage = AudioAttributes.USAGE_MEDIA,
             contentType = AudioAttributes.CONTENT_TYPE_SPEECH,
             channels = channels
         )
@@ -490,10 +535,52 @@ class DjAudioEngine(
         return playPcmBlocking(
             pcm = shorts,
             sampleRate = sampleRate,
-            usage = AudioAttributes.USAGE_ASSISTANT,
+            usage = AudioAttributes.USAGE_MEDIA,
             contentType = AudioAttributes.CONTENT_TYPE_SPEECH,
             channels = 1
         )
+    }
+
+    private fun playEncodedAudioFile(bytes: ByteArray, mime: String): Boolean {
+        val ext = when {
+            mime.contains("mp3", true) || mime.contains("mpeg", true) -> "mp3"
+            mime.contains("ogg", true) -> "ogg"
+            mime.contains("aac", true) -> "aac"
+            else -> "m4a"
+        }
+        val tmp = runCatching { File.createTempFile("gdj_tts_", ".$ext", context.cacheDir) }.getOrNull()
+            ?: return false
+        return try {
+            tmp.writeBytes(bytes)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var ok = false
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(speechAudioAttrs)
+                setDataSource(tmp.absolutePath)
+                setOnCompletionListener {
+                    ok = true
+                    latch.countDown()
+                }
+                setOnErrorListener { _, _, _ ->
+                    ok = false
+                    latch.countDown()
+                    true
+                }
+                prepare()
+                start()
+            }
+            activeMediaPlayer = mp
+            latch.await(18, java.util.concurrent.TimeUnit.SECONDS)
+            ok
+        } catch (e: Exception) {
+            trace.log("TTS_ERR", "MediaPlayer error: ${e.message}", TraceTone.WARN)
+            false
+        } finally {
+            runCatching { activeMediaPlayer?.stop() }
+            runCatching { activeMediaPlayer?.release() }
+            activeMediaPlayer = null
+            runCatching { tmp.delete() }
+        }
     }
 
     private fun applyFadeEdges(pcm: ShortArray, sampleRate: Int) {
@@ -519,9 +606,9 @@ class DjAudioEngine(
         val safeRate = sampleRate.coerceIn(8000, 48000)
         val safeChannels = channels.coerceIn(1, 2)
         val channelMask = if (safeChannels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
-        val byteLen = pcm.size * 2
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
             .let { if (it <= 0) 4096 else it }
+        val streamBufBytes = maxOf(minBuf * 2, 16384)
 
         val track = runCatching {
             AudioTrack.Builder()
@@ -538,8 +625,8 @@ class DjAudioEngine(
                         .setChannelMask(channelMask)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, byteLen))
-                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(streamBufBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         }.getOrNull() ?: return false
 
@@ -550,16 +637,21 @@ class DjAudioEngine(
 
         activeTrack = track
         return try {
-            track.write(pcm, 0, pcm.size)
             track.play()
-            val durationMs = ((pcm.size.toDouble() / safeChannels / safeRate) * 1000.0).toLong() + 40L
-            var elapsed = 0L
-            while (elapsed < durationMs && activeTrack === track) {
-                val step = min(40L, durationMs - elapsed)
-                Thread.sleep(step)
-                elapsed += step
+            var offset = 0
+            val chunkShorts = 4096
+            while (offset < pcm.size && activeTrack === track) {
+                val count = min(chunkShorts, pcm.size - offset)
+                val written = track.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) break
+                offset += written
             }
-            activeTrack === track
+            if (activeTrack === track) {
+                // Allow the trailing hardware buffer to drain cleanly
+                val tailMs = ((streamBufBytes.toDouble() / 2.0 / safeChannels / safeRate) * 1000.0).toLong().coerceIn(40L, 220L)
+                Thread.sleep(tailMs)
+            }
+            activeTrack === track && offset >= pcm.size
         } catch (_: Exception) {
             false
         } finally {

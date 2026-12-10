@@ -40,6 +40,12 @@ jobs:
           else
             keytool -printcert -jarfile "$APK" | tee apk-cert.txt || true
           fi
+          {
+            echo "## GEMINI DECK Debug APK"
+            echo '```'
+            cat apk-cert.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK and Certificate Info
         uses: actions/upload-artifact@v4

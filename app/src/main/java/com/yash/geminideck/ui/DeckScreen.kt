@@ -327,6 +327,7 @@ fun DeckScreen(
             preferences = preferences,
             traceEntries = traceEntries,
             isPreviewingVoice = isPreviewingVoice,
+            statusMessage = toastMessage ?: traceEntries.lastOrNull()?.let { "[${it.tag}] ${it.message}" },
             onDismiss = { showSettingsSheet = false },
             onSaveCredentials = viewModel::saveVaultCredentials,
             onSelectGeminiVoice = viewModel::setGeminiVoice,
