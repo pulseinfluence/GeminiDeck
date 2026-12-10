@@ -34,6 +34,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
@@ -72,7 +75,9 @@ class DjAudioEngine(
 
     private var groqCooldownUntilMs = 0L
     private var geminiTtsCooldownUntilMs = 0L
-    private val utteranceCallbacks = mutableMapOf<String, CompletableDeferred<Boolean>>()
+    private val utteranceCallbacks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val lastScratchAtMs = AtomicLong(0L)
+    private val scratchBusy = AtomicBoolean(false)
 
     private val speechAudioAttrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -125,8 +130,13 @@ class DjAudioEngine(
     fun playScratchBurst(angularDeltaRad: Float) {
         val speed = min(2.4f, abs(angularDeltaRad) * 14f)
         if (speed < 0.08f) return
+        val now = System.currentTimeMillis()
+        if (now - lastScratchAtMs.get() < 50L) return
+        if (!scratchBusy.compareAndSet(false, true)) return
+        lastScratchAtMs.set(now)
+
         engineScope.launch {
-            runCatching {
+            try {
                 val sampleRate = 22050
                 val sampleCount = (sampleRate * 0.040f).toInt()
                 val pcm = ShortArray(sampleCount)
@@ -141,6 +151,9 @@ class DjAudioEngine(
                         .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                 }
                 playPcmBlocking(pcm, sampleRate, AudioAttributes.USAGE_MEDIA, AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            } catch (_: Exception) {
+            } finally {
+                scratchBusy.set(false)
             }
         }
     }
@@ -440,15 +453,18 @@ class DjAudioEngine(
         while (idx + 8 <= wav.size) {
             val chunkId = String(wav, idx, 4)
             val chunkSize = bb.getInt(idx + 4)
+            if (chunkSize < 0) break
             if (chunkId == "fmt " && idx + 24 <= wav.size) {
-                channels = bb.getShort(idx + 10).toInt().coerceAtLeast(1)
-                sampleRate = bb.getInt(idx + 12).coerceAtLeast(8000)
+                channels = bb.getShort(idx + 10).toInt().coerceIn(1, 2)
+                sampleRate = bb.getInt(idx + 12).coerceIn(8000, 48000)
             } else if (chunkId == "data") {
                 dataOffset = idx + 8
                 dataSize = min(chunkSize, wav.size - dataOffset)
                 break
             }
-            idx += 8 + chunkSize + (chunkSize and 1)
+            val nextIdx = idx.toLong() + 8L + chunkSize.toLong() + (chunkSize and 1).toLong()
+            if (nextIdx <= idx || nextIdx > wav.size) break
+            idx = nextIdx.toInt()
         }
         if (dataOffset < 0 || dataSize <= 2) return false
         val pcmCount = dataSize / 2
@@ -499,32 +515,44 @@ class DjAudioEngine(
         contentType: Int,
         channels: Int = 1
     ): Boolean {
-        val channelMask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        if (pcm.isEmpty()) return false
+        val safeRate = sampleRate.coerceIn(8000, 48000)
+        val safeChannels = channels.coerceIn(1, 2)
+        val channelMask = if (safeChannels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val byteLen = pcm.size * 2
-        val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(usage)
-                    .setContentType(contentType)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelMask)
-                    .build()
-            )
-            .setBufferSizeInBytes(maxOf(minBuf, byteLen))
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
+        val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+            .let { if (it <= 0) 4096 else it }
+
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(contentType)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(safeRate)
+                        .setChannelMask(channelMask)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf, byteLen))
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+        }.getOrNull() ?: return false
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return false
+        }
 
         activeTrack = track
         return try {
             track.write(pcm, 0, pcm.size)
             track.play()
-            val durationMs = ((pcm.size.toDouble() / channels / sampleRate) * 1000.0).toLong() + 40L
+            val durationMs = ((pcm.size.toDouble() / safeChannels / safeRate) * 1000.0).toLong() + 40L
             var elapsed = 0L
             while (elapsed < durationMs && activeTrack === track) {
                 val step = min(40L, durationMs - elapsed)

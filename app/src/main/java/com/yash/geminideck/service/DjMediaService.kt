@@ -42,7 +42,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -95,12 +97,17 @@ class DeckController(private val app: GeminiDeckApp) {
     private var appRemote: SpotifyAppRemote? = null
 
     private var demoTickerJob: Job? = null
+    @Volatile
     private var trackStartedAtMs: Long = 0L
+    @Volatile
     private var lastTtsProvider: String = "groq"
+    @Volatile
     private var lastTtsLatencyMs: Long = 0L
     private var tracksSinceLastSegue: Int = 0
     private var nextSegueThreshold: Int = Random.nextInt(4, 6) // 4..5 natural track changes
+    @Volatile
     private var manualActionAtMs: Long = 0L
+    @Volatile
     private var extendingQueue: Boolean = false
     private var chatSeq = 1L
 
@@ -112,10 +119,14 @@ class DeckController(private val app: GeminiDeckApp) {
 
     fun startService(context: Context) {
         val intent = Intent(context, DjMediaService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }.onFailure { err ->
+            app.trace.log("SERVICE", "Foreground start deferred: ${err.message}", TraceTone.WARN)
         }
     }
 
@@ -764,8 +775,9 @@ class DeckController(private val app: GeminiDeckApp) {
     }
 
     private fun extractPaletteFromBitmap(bitmap: Bitmap): Triple<Long, Long, Long> {
-        return runCatching {
-            val scaled = Bitmap.createScaledBitmap(bitmap, 24, 24, true)
+        var scaled: Bitmap? = null
+        return try {
+            scaled = Bitmap.createScaledBitmap(bitmap, 24, 24, true)
             var bestR = 29
             var bestG = 185
             var bestB = 84
@@ -795,7 +807,13 @@ class DeckController(private val app: GeminiDeckApp) {
             val accB = min(255, bestB + 40)
             val accent = (0xFFL shl 24) or (accR.toLong() shl 16) or (accG.toLong() shl 8) or accB.toLong()
             Triple(primary, secondary, accent)
-        }.getOrDefault(Triple(0xFF1DB954L, 0xFF115E59L, 0xFF22D3EEL))
+        } catch (_: Exception) {
+            Triple(0xFF1DB954L, 0xFF115E59L, 0xFF22D3EEL)
+        } finally {
+            if (scaled != null && scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
     }
 
     fun release() {
@@ -828,21 +846,27 @@ class DjMediaService : Service() {
         app.controller.connectSpotifyAppRemote(this)
 
         serviceScope.launch {
-            app.controller.state.collect { st ->
-                val title = st.currentTrack?.name ?: "GEMINI DECK"
-                val subtitle = if (st.currentTrack != null) {
-                    "${st.currentTrack.artist} • ${st.deckStatus.badgeText}"
-                } else {
-                    "AI DJ • ${st.deckStatus.badgeText}"
+            app.controller.state
+                .map { st ->
+                    Triple(
+                        st.currentTrack?.name ?: "GEMINI DECK",
+                        st.currentTrack?.artist.orEmpty(),
+                        st.deckStatus.badgeText
+                    )
                 }
-                val mgr = getSystemService(NotificationManager::class.java)
-                mgr.notify(NOTIF_ID, buildNotification(subtitle, title))
-            }
+                .distinctUntilChanged()
+                .collect { (trackTitle, artist, badge) ->
+                    val subtitle = if (artist.isNotBlank()) "$artist • $badge" else "AI DJ • $badge"
+                    runCatching {
+                        val mgr = getSystemService(NotificationManager::class.java)
+                        mgr?.notify(NOTIF_ID, buildNotification(subtitle, trackTitle))
+                    }
+                }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

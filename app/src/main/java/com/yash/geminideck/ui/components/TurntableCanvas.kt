@@ -68,19 +68,27 @@ fun TurntableCanvas(
     var platterAngle by remember { mutableFloatStateOf(0f) }
     var frameMillis by remember { mutableLongStateOf(0L) }
 
-    // 120fps platter & diode animation loop
+    // 120fps platter & diode animation loop (only runs when animated; zero recompositions via state reads inside draw/graphicsLayer)
     LaunchedEffect(isPlaying, isScratching, isSpeaking, ledMode) {
+        val needsHighFreq = isPlaying || isScratching || isSpeaking
+        if (!needsHighFreq && ledMode == LedMode.OFF) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
-            withFrameNanos { ns ->
-                if (lastNs != 0L) {
-                    val dt = ((ns - lastNs) / 1_000_000_000f).coerceAtMost(0.08f)
-                    if (isPlaying && !isScratching) {
-                        platterAngle = (platterAngle + 200f * dt) % 360f
+            if (needsHighFreq) {
+                withFrameNanos { ns ->
+                    if (lastNs != 0L) {
+                        val dt = ((ns - lastNs) / 1_000_000_000f).coerceAtMost(0.08f)
+                        if (isPlaying && !isScratching) {
+                            platterAngle = (platterAngle + 200f * dt) % 360f
+                        }
                     }
+                    lastNs = ns
+                    frameMillis = ns / 1_000_000L
                 }
-                lastNs = ns
-                frameMillis = ns / 1_000_000L
+            } else {
+                // Standby LED breathe at ~24fps to conserve battery
+                kotlinx.coroutines.delay(42L)
+                frameMillis = System.nanoTime() / 1_000_000L
             }
         }
     }

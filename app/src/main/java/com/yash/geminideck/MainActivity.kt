@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionAndStartService()
-        intent?.data?.let { viewModel.handleOAuthCallback(it) }
+        consumeOAuthIntent(intent)
 
         setContent {
             GeminiDeckTheme {
@@ -61,7 +61,15 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.data?.let { viewModel.handleOAuthCallback(it) }
+        consumeOAuthIntent(intent)
+    }
+
+    private fun consumeOAuthIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "geminideck" && data.host == "callback") {
+            intent.data = null // Prevent duplicate code exchange on rotation
+            viewModel.handleOAuthCallback(data)
+        }
     }
 
     override fun onDestroy() {
@@ -107,39 +115,54 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        viewModel.setMicListening(true)
-                    }
-
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {
-                        viewModel.setMicListening(false)
-                    }
-
-                    override fun onError(error: Int) {
-                        viewModel.setMicListening(false)
-                        viewModel.showToast("Mic input ended (code $error)")
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        viewModel.setMicListening(false)
-                        val text = results
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            .orEmpty()
-                        if (text.isNotBlank()) {
-                            viewModel.submitPrompt(text)
+            speechRecognizer = runCatching {
+                SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            viewModel.setMicListening(true)
                         }
-                    }
 
-                    override fun onPartialResults(partialResults: Bundle?) {}
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-            }
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {
+                            viewModel.setMicListening(false)
+                        }
+
+                        override fun onError(error: Int) {
+                            viewModel.setMicListening(false)
+                            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                                runCatching { speechRecognizer?.destroy() }
+                                speechRecognizer = null
+                            }
+                            if (error != SpeechRecognizer.ERROR_CLIENT) {
+                                viewModel.showToast("Mic input ended (code $error)")
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            viewModel.setMicListening(false)
+                            val text = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                .orEmpty()
+                            if (text.isNotBlank()) {
+                                viewModel.submitPrompt(text)
+                            }
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+                }
+            }.getOrNull()
+        }
+
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            viewModel.setMicListening(false)
+            viewModel.showToast("Speech recognizer unavailable")
+            return
         }
 
         val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -148,6 +171,9 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         viewModel.setMicListening(true)
-        speechRecognizer?.startListening(recognizerIntent)
+        runCatching { recognizer.startListening(recognizerIntent) }.onFailure {
+            viewModel.setMicListening(false)
+            viewModel.showToast("Could not start voice capture")
+        }
     }
 }

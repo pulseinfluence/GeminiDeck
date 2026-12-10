@@ -34,7 +34,12 @@ jobs:
       - name: Extract Debug APK SHA-1
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          keytool -printcert -jarfile "$APK" | tee apk-cert.txt
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" | tee apk-cert.txt
+          else
+            keytool -printcert -jarfile "$APK" | tee apk-cert.txt || true
+          fi
 
       - name: Upload APK and Certificate Info
         uses: actions/upload-artifact@v4

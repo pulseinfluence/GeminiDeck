@@ -85,6 +85,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -1417,6 +1418,7 @@ private fun PromptInputBar(
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
+    val keyboard = LocalSoftwareKeyboardController.current
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -1424,7 +1426,10 @@ private fun PromptInputBar(
         placeholder = { Text(placeholder, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
         keyboardActions = KeyboardActions(onSend = {
-            if (value.isNotBlank()) onSend()
+            if (value.isNotBlank()) {
+                keyboard?.hide()
+                onSend()
+            }
         }),
         trailingIcon = {
             Box(
@@ -1436,6 +1441,7 @@ private fun PromptInputBar(
                     .clickable {
                         if (value.isNotBlank()) {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            keyboard?.hide()
                             onSend()
                         }
                     },

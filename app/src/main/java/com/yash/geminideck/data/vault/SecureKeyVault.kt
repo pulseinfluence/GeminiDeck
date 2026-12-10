@@ -70,9 +70,10 @@ class SecureKeyVault(private val context: Context) {
         val GROQ_VOICES = listOf("troy", "daniel", "austin", "hannah", "autumn", "diana")
     }
 
+    @Synchronized
     private fun getOrCreateSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+        val existing = runCatching { keyStore.getKey(KEY_ALIAS, null) as? SecretKey }.getOrNull()
         if (existing != null) return existing
 
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
@@ -90,13 +91,15 @@ class SecureKeyVault(private val context: Context) {
 
     private fun encrypt(plainText: String): String {
         if (plainText.isBlank()) return ""
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv // 12 bytes
-        val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-        val ctB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-        return "$ivB64:$ctB64"
+        return runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+            val iv = cipher.iv // 12 bytes
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+            "$ivB64:$ctB64"
+        }.getOrDefault("")
     }
 
     private fun decrypt(payload: String?): String {
